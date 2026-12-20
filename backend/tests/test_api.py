@@ -174,6 +174,13 @@ def test_postgres_url_normalization_and_ssl_mapping(monkeypatch):
         assert "sslmode=" not in cleaned
         assert "channel_binding=" not in cleaned
         assert kwargs["connect_args"] == {"ssl": True}
+
+        pooler_cleaned, pooler_kwargs = _prepare_engine_args(
+            "postgresql+asyncpg://user:pass@ep-cool-pooler.ap-southeast-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+        )
+        assert "sslmode=" not in pooler_cleaned
+        assert "channel_binding=" not in pooler_cleaned
+        assert pooler_kwargs["connect_args"] == {"ssl": True, "statement_cache_size": 0}
     finally:
         get_settings.cache_clear()
 

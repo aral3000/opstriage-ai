@@ -24,9 +24,15 @@ def _prepare_engine_args(raw_url: str) -> tuple[str, dict]:
     query.pop("channel_binding", None)
     cleaned_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 
-    kwargs: dict = {"pool_pre_ping": True, "pool_size": 5, "max_overflow": 5}
+    kwargs: dict = {"pool_pre_ping": True, "pool_size": 2, "max_overflow": 2}
+    connect_args: dict = {}
     if sslmode in {"require", "verify-ca", "verify-full"}:
-        kwargs["connect_args"] = {"ssl": True}
+        connect_args["ssl"] = True
+    # Neon pooler runs PgBouncer in transaction mode; asyncpg prepared statements break across pooled connections.
+    if "-pooler" in (parts.hostname or ""):
+        connect_args["statement_cache_size"] = 0
+    if connect_args:
+        kwargs["connect_args"] = connect_args
     return cleaned_url, kwargs
 
 
