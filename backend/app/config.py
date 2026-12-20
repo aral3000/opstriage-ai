@@ -7,7 +7,7 @@ class Settings(BaseSettings):
 
     database_url: str = "sqlite+aiosqlite:///./opstriage.db"
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.0-flash"
+    gemini_model: str = "gemini-flash-lite-latest"
     llm_timeout_seconds: float = 12.0
     cors_origins: str = "http://localhost:5173,http://localhost:8080,http://127.0.0.1:5173"
     webhook_secret: str = ""
