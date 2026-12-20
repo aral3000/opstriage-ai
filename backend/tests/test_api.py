@@ -1,0 +1,179 @@
+import pytest
+from httpx import ASGITransport, AsyncClient
+
+from app.config import get_settings
+from app.db import get_engine, init_db, reset_db_state
+from app.main import app
+
+
+@pytest.fixture
+async def client(tmp_path, monkeypatch):
+    db_file = tmp_path / "test_opstriage.db"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file.as_posix()}")
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("WEBHOOK_SECRET", "")
+    get_settings.cache_clear()
+    reset_db_state()
+    await init_db()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as ac:
+        yield ac
+
+    await get_engine().dispose()
+    reset_db_state()
+    get_settings.cache_clear()
+
+
+async def test_healthz_and_runbooks(client):
+    r = await client.get("/healthz")
+    assert r.status_code == 200
+    assert r.json()["database"] == "up"
+
+    rb = await client.get("/runbooks")
+    assert rb.status_code == 200
+    assert len(rb.json()) == 5
+
+
+async def test_webhook_idempotency_and_redaction(client):
+    payload = {
+        "service": "payments-api",
+        "title": "QueuePool timeout spike",
+        "raw_log": "TimeoutError dsn=postgresql://svc:Secret999!@10.1.2.3:5432/db mail=dev@acme.io",
+    }
+    first = await client.post("/webhooks/alerts", json=payload)
+    assert first.status_code == 200
+    d1 = first.json()
+    assert d1["deduplicated"] is False
+    assert d1["incident"]["occurrence_count"] == 1
+    assert "Secret999!" not in d1["incident"]["redacted_log"]
+    assert "dev@acme.io" not in d1["incident"]["redacted_log"]
+    assert len(d1["incident"]["runs"]) == 1
+
+    # Duplicate retry should increment occurrence_count without creating a second agent run.
+    second = await client.post("/webhooks/alerts", json=payload)
+    assert second.status_code == 200
+    d2 = second.json()
+    assert d2["deduplicated"] is True
+    assert d2["incident"]["id"] == d1["incident"]["id"]
+    assert d2["incident"]["occurrence_count"] == 2
+    assert len(d2["incident"]["runs"]) == 1
+
+
+async def test_simulator_and_hitl_decision_audit_trail(client):
+    scenarios = await client.get("/simulator/scenarios")
+    assert scenarios.status_code == 200
+    assert len(scenarios.json()) == 5
+
+    trig = await client.post("/simulator/trigger/prompt-injection-oom")
+    assert trig.status_code == 200
+    inc = trig.json()["incident"]
+    inc_id = inc["id"]
+    assert inc["prompt_injection_flagged"] is True
+    assert inc["status"] == "AWAITING_APPROVAL"
+
+    bad = await client.post(f"/incidents/{inc_id}/decision", json={"reviewer": "a", "decision": "APPROVED"})
+    assert bad.status_code == 422
+
+    ok = await client.post(
+        f"/incidents/{inc_id}/decision",
+        json={"reviewer": "aral", "decision": "APPROVED", "note": "Verified diagnostics safely."},
+    )
+    assert ok.status_code == 200
+    updated = ok.json()
+    assert updated["status"] == "RESOLVED"
+    assert len(updated["approvals"]) == 1
+    assert updated["approvals"][0]["reviewer"] == "aral"
+    assert updated["approvals"][0]["previous_status"] == "AWAITING_APPROVAL"
+
+    # Reject second decision on already-resolved incident.
+    conflict = await client.post(
+        f"/incidents/{inc_id}/decision",
+        json={"reviewer": "aral", "decision": "REJECTED"},
+    )
+    assert conflict.status_code == 409
+
+    # Confirm 404 for unknown incident/scenario.
+    assert (await client.get("/incidents/999999")).status_code == 404
+    assert (await client.post("/simulator/trigger/does-not-exist")).status_code == 404
+
+
+async def test_webhook_secret_enforcement_on_all_write_endpoints(client, monkeypatch):
+    monkeypatch.setenv("WEBHOOK_SECRET", "top-secret-hmac")
+    get_settings.cache_clear()
+    payload = {"service": "auth-service", "title": "401 surge", "raw_log": "JWT expired error"}
+
+    assert (await client.post("/webhooks/alerts", json=payload)).status_code == 401
+    assert (await client.post("/simulator/trigger/db-pool-leak")).status_code == 401
+    assert (await client.post("/incidents/1/decision", json={"reviewer": "aral", "decision": "APPROVED"})).status_code == 401
+
+    wrong = await client.post("/webhooks/alerts", json=payload, headers={"X-Webhook-Secret": "wrong"})
+    assert wrong.status_code == 401
+
+    valid = await client.post("/webhooks/alerts", json=payload, headers={"X-Webhook-Secret": "top-secret-hmac"})
+    assert valid.status_code == 200
+    inc_id = valid.json()["incident"]["id"]
+
+    dec = await client.post(
+        f"/incidents/{inc_id}/decision",
+        json={"reviewer": "aral", "decision": "APPROVED"},
+        headers={"X-Webhook-Secret": "top-secret-hmac"},
+    )
+    assert dec.status_code == 200
+
+
+async def test_stuck_open_incident_retried_on_duplicate_webhook(client):
+    from app.db import get_session_factory
+    from app.models import Incident
+
+    async with get_session_factory()() as sess:
+        sess.add(
+            Incident(
+                fingerprint="stuck-fp-1",
+                source="webhook",
+                service="payments-api",
+                title="Pool timeout",
+                status="OPEN",
+                redacted_log="",
+            )
+        )
+        await sess.commit()
+
+    resp = await client.post(
+        "/webhooks/alerts",
+        json={
+            "service": "payments-api",
+            "title": "Pool timeout",
+            "raw_log": "QueuePool timeout reached",
+            "fingerprint": "stuck-fp-1",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["deduplicated"] is False
+    assert data["incident"]["status"] == "AWAITING_APPROVAL"
+    assert data["incident"]["occurrence_count"] == 2
+    assert len(data["incident"]["runs"]) == 1
+
+
+async def test_fingerprint_validation_rejects_bad_chars_and_overlong(client):
+    base = {"service": "auth-service", "title": "401 surge", "raw_log": "JWT expired error"}
+    assert (await client.post("/webhooks/alerts", json={**base, "fingerprint": "a" * 65})).status_code == 422
+    assert (await client.post("/webhooks/alerts", json={**base, "fingerprint": "bad fp/with spaces"})).status_code == 422
+
+
+def test_postgres_url_normalization_and_ssl_mapping(monkeypatch):
+    from app.db import _prepare_engine_args
+
+    monkeypatch.setenv("DATABASE_URL", "postgres://user:pass@ep-cool.neon.tech/opstriage?sslmode=require&channel_binding=require")
+    get_settings.cache_clear()
+    try:
+        normalized = get_settings().normalized_database_url
+        assert normalized.startswith("postgresql+asyncpg://")
+        cleaned, kwargs = _prepare_engine_args(normalized)
+        assert "sslmode=" not in cleaned
+        assert "channel_binding=" not in cleaned
+        assert kwargs["connect_args"] == {"ssl": True}
+    finally:
+        get_settings.cache_clear()
+

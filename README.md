@@ -1,0 +1,99 @@
+# OpsTriage AI
+
+Production-oriented incident triage and runbook agent built with **FastAPI**, **React + TypeScript**, **PostgreSQL**, **Docker**, **automated testing (`pytest` + `Vitest`)**, and **GCP Cloud Run** deployment config.
+
+> Note: The frontend UI is a utilitarian operational *draft without direction* (no separate `DESIGN.md` was provided), using dials `ENERGY 1 / RHYTHM 1 / MOTION 1`.
+
+## Architecture
+
+```text
+Webhook / Alert Simulator
+        |
+        v
+React + TypeScript Console  --(/api)-->  FastAPI Agent Service
+                                           |-- Input Guardrails (secret/JWT/PII redaction + prompt-injection detection)
+                                           |-- Runbook & Prior Incident Lookup (PostgreSQL)
+                                           |-- Gemini API Triage (timeout + rule-based fallback on 429/invalid JSON)
+                                           |-- Output Guardrails (read-only command allowlist + shell-chaining block)
+                                           |-- Observability (structlog JSON + agent_runs/tool_calls + optional Langfuse)
+                                           |-- Human-in-the-Loop Approval & Audit Trail (PostgreSQL)
+```
+
+## Database Schema (PostgreSQL)
+
+- `runbooks`: seeded SRE runbooks with keywords, severity hints, and diagnostic steps.
+- `incidents`: persisted alerts with **`UNIQUE(fingerprint)`** for webhook retry idempotency, redacted logs, redaction counts, prompt-injection flags, and triage outputs.
+- `agent_runs`: per-run `trace_id`, model, mode (`llm` or `fallback`), `input_tokens`, `output_tokens`, and `latency_ms`.
+- `tool_calls`: step-by-step tool spans linked to each `agent_run`.
+- `approval_audit_logs`: immutable HITL reviewer decision transitions (`AWAITING_APPROVAL -> RESOLVED | REJECTED`).
+
+Neon/Supabase `postgres://` and `postgresql://` URLs are normalized to `postgresql+asyncpg://`, and `sslmode=require` is mapped to `asyncpg` `connect_args={"ssl": True}`.
+
+## Local Development
+
+### Option 1: Docker Compose (with PostgreSQL 16)
+
+```bash
+docker compose up --build
+```
+
+- Frontend: `http://localhost:8080`
+- Backend API: `http://localhost:8000`
+- Health check: `http://localhost:8000/healthz`
+
+### Option 2: Direct Dev (No Docker Required)
+
+Backend (defaults to local SQLite file if `DATABASE_URL` is unset; set `DATABASE_URL` for PostgreSQL):
+
+```bash
+cd backend
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt -r requirements-dev.txt
+uvicorn app.main:app --reload --port 8000
+```
+
+Frontend:
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173`. Vite proxies `/api/*` to `http://127.0.0.1:8000`.
+
+## Testing
+
+```bash
+# Backend unit + integration tests
+cd backend && pytest -v
+
+# Frontend component tests + typecheck + production build
+cd frontend && npm test && npm run build
+```
+
+## Security & Guardrails Notes
+
+- **Webhook & write authentication:** set `WEBHOOK_SECRET` to enforce `X-Webhook-Secret` header validation (`hmac.compare_digest`) across all mutating endpoints (`/webhooks/alerts`, `/simulator/trigger/{id}`, `/incidents/{id}/decision`). The UI prompts for the secret in `sessionStorage` when a write call returns `401`.
+- **Untrusted inputs:** `service`, `title`, `prior_incidents`, and `raw_log` are redacted, scanned for prompt injection, and wrapped inside `<untrusted_log>...</untrusted_log>` with closing-tag escaping.
+- **No automated execution:** the agent only suggests read-only commands approved by a strict prefix allowlist (no `curl`, no `-f/--follow`, `psql` restricted to read-only `pg_stat_*`/`pg_locks` catalogs, and shell metacharacter rejection).
+- **API key hygiene:** Gemini API key is passed in the `x-goog-api-key` header (never in query strings), and `fallback_reason` is redacted before storage/logging.
+- **Resilient fallback:** missing `GEMINI_API_KEY`, HTTP 429, timeouts, or malformed JSON automatically drop back to deterministic rule-based triage so the API returns `200 OK`.
+
+## Zero-Cost GCP Cloud Run Deploy (via GitHub Actions)
+
+1. Provision a free PostgreSQL database on **Neon** or **Supabase**.
+2. In GCP, enable `run.googleapis.com`, `artifactregistry.googleapis.com`, and `secretmanager.googleapis.com`.
+3. Create an Artifact Registry Docker repo named `opstriage` in `asia-southeast2`.
+4. Store `DATABASE_URL` (`opstriage-database-url`), `GEMINI_API_KEY` (`opstriage-gemini-key`), and `WEBHOOK_SECRET` (`opstriage-webhook-secret`) in Secret Manager.
+5. Configure GitHub Actions repository variables `GCP_PROJECT_ID` (and optional `CORS_ORIGINS`) plus secrets `GCP_WIF_PROVIDER` + `GCP_DEPLOY_SA` (Workload Identity Federation).
+6. Push to `main`. The workflow runs `pytest`, `Vitest`, `npm run build`, builds multi-stage images (with `.dockerignore` and no dev test deps in runtime), and deploys both services with `--min-instances 0 --max-instances 1 --cpu-throttling` to avoid idle cost.
+7. Set a `$1` billing budget alert in GCP Billing.
+
+## Deliberate Simplifications (`ponytail:`)
+
+- `guardrails.py`: regex redaction covers common token/PII formats; add Microsoft Presidio or cloud DLP for arbitrary custom secrets.
+- `agent.py`: keyword runbook matching handles small catalogs cleanly; move to `pgvector` once runbooks exceed ~200 entries.
+- `db.py`: `create_all` assumes single-instance boot (`--max-instances=1`); switch to Alembic migrations before scaling out or altering schemas in prod.
+- `main.py`: shared write secret without per-user SSO; add OAuth/RBAC and rate limiting before team or public multi-user rollout.
