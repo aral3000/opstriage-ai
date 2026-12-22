@@ -1,6 +1,13 @@
 # OpsTriage AI
 
-Production-oriented incident triage and runbook agent built with **FastAPI**, **React + TypeScript**, **PostgreSQL**, **Docker**, **automated testing (`pytest` + `Vitest`)**, and **GCP Cloud Run** deployment config.
+Production-oriented incident triage and runbook agent built with **FastAPI**, **React + TypeScript**, **PostgreSQL**, **Docker**, **automated testing (`pytest` + `Vitest`)**, and **Vercel** / **GCP Cloud Run** deployment configs.
+
+## Live Demo
+
+- **Frontend Console:** https://opstriage-ai-three.vercel.app
+- **Backend API:** https://opstriage-ai-api.vercel.app ([`/healthz`](https://opstriage-ai-api.vercel.app/healthz), [`/runbooks`](https://opstriage-ai-api.vercel.app/runbooks), [`/incidents`](https://opstriage-ai-api.vercel.app/incidents))
+- **Runtime:** Vercel Hobby (zero-config FastAPI Fluid Compute + Vite) + **Neon PostgreSQL** + **`gemini-flash-lite-latest`** (~3.2s live end-to-end triage)
+- **Write auth:** mutating endpoints (`/webhooks/alerts`, `/simulator/trigger/{id}`, `/incidents/{id}/decision`) require `X-Webhook-Secret`.
 
 > Note: The frontend UI is a utilitarian operational *draft without direction* (no separate `DESIGN.md` was provided), using dials `ENERGY 1 / RHYTHM 1 / MOTION 1`.
 
@@ -27,7 +34,7 @@ React + TypeScript Console  --(/api)-->  FastAPI Agent Service
 - `tool_calls`: step-by-step tool spans linked to each `agent_run`.
 - `approval_audit_logs`: immutable HITL reviewer decision transitions (`AWAITING_APPROVAL -> RESOLVED | REJECTED`).
 
-Neon/Supabase `postgres://` and `postgresql://` URLs are normalized to `postgresql+asyncpg://`, and `sslmode=require` is mapped to `asyncpg` `connect_args={"ssl": True}`.
+Neon/Supabase `postgres://` and `postgresql://` URLs are normalized to `postgresql+asyncpg://`. `sslmode=require` maps to `connect_args={"ssl": True}`, `channel_binding` is stripped for `asyncpg` compatibility, and Neon `-pooler` (PgBouncer transaction mode) hosts automatically disable prepared-statement caching (`statement_cache_size=0`).
 
 ## Local Development
 
@@ -66,20 +73,29 @@ Open `http://localhost:5173`. Vite proxies `/api/*` to `http://127.0.0.1:8000`.
 ## Testing
 
 ```bash
-# Backend unit + integration tests
+# Backend unit + integration tests (15/15 passing)
 cd backend && pytest -v
 
-# Frontend component tests + typecheck + production build
+# Frontend component tests (4/4 passing) + typecheck + production build
 cd frontend && npm test && npm run build
 ```
 
 ## Security & Guardrails Notes
 
+- **Independent adversarial audit:** 14/14 findings closed and re-verified (`pytest` 15/15, `Vitest` 4/4, `tsc + vite build` OK).
 - **Webhook & write authentication:** set `WEBHOOK_SECRET` to enforce `X-Webhook-Secret` header validation (`hmac.compare_digest`) across all mutating endpoints (`/webhooks/alerts`, `/simulator/trigger/{id}`, `/incidents/{id}/decision`). The UI prompts for the secret in `sessionStorage` when a write call returns `401`.
 - **Untrusted inputs:** `service`, `title`, `prior_incidents`, and `raw_log` are redacted, scanned for prompt injection, and wrapped inside `<untrusted_log>...</untrusted_log>` with closing-tag escaping.
 - **No automated execution:** the agent only suggests read-only commands approved by a strict prefix allowlist (no `curl`, no `-f/--follow`, `psql` restricted to read-only `pg_stat_*`/`pg_locks` catalogs, and shell metacharacter rejection).
 - **API key hygiene:** Gemini API key is passed in the `x-goog-api-key` header (never in query strings), and `fallback_reason` is redacted before storage/logging.
 - **Resilient fallback:** missing `GEMINI_API_KEY`, HTTP 429, timeouts, or malformed JSON automatically drop back to deterministic rule-based triage so the API returns `200 OK`.
+
+## Zero-Card Live Deploy (Vercel + Neon PostgreSQL)
+
+Both services currently run on Vercel's free Hobby tier without a credit card:
+
+- **Backend (`backend/`):** zero-config FastAPI Fluid Compute via `[tool.vercel] entrypoint = "app.main:app"` and `[project] dependencies` in `backend/pyproject.toml` (Vercel's `uv` builder reads `pyproject.toml` when present). Required env vars: `DATABASE_URL`, `GEMINI_API_KEY`, `GEMINI_MODEL` (`gemini-flash-lite-latest`), `WEBHOOK_SECRET`, `CORS_ORIGINS`.
+- **Frontend (`frontend/`):** Vite build with `VITE_API_URL` pointing to the deployed backend origin.
+- Both directories include `.vercelignore` so local `.venv/`, `node_modules/`, `tests/`, and `.env*` are never uploaded.
 
 ## Zero-Cost GCP Cloud Run Deploy (via GitHub Actions)
 
