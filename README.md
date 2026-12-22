@@ -74,7 +74,7 @@ Open `http://localhost:5173`. Vite proxies `/api/*` to `http://127.0.0.1:8000`.
 ## Testing
 
 ```bash
-# Backend unit + integration tests (17/17 passing)
+# Backend unit + integration tests (20/20 passing)
 cd backend && pytest -v
 
 # Frontend component tests (4/4 passing) + typecheck + production build
@@ -83,11 +83,11 @@ cd frontend && npm test && npm run build
 
 ## Security & Guardrails Notes
 
-- **Guardrail hardening (2026-12-22):** closed external adversarial review bypasses in `guardrails.py` and `main.py` (`pytest` 17/17, `Vitest` 4/4, `tsc + vite build` OK). Note: regex redaction and prompt-injection checks are defense-in-depth heuristics, not complete sandboxes.
+- **Guardrail hardening (2026-12-22):** fixed known bypasses found in AI-assisted review (`guardrails.py`, `main.py`, `db.py`); filters are best-effort defense-in-depth, not complete sandboxes.
 - **Webhook & write authentication:** set `WEBHOOK_SECRET` to enforce `X-Webhook-Secret` header validation (`hmac.compare_digest`) across all mutating endpoints (`/webhooks/alerts`, `/simulator/trigger/{id}`, `/incidents/{id}/decision`). The UI prompts for the secret in `sessionStorage` when a write call returns `401`. Note: read endpoints (`GET /incidents`) remain unauthenticated for the public demo console.
-- **Untrusted inputs:** `service`, `title`, `prior_incidents`, and `raw_log` are redacted (including prefixed env vars such as `DB_PASSWORD`/`AWS_SECRET_ACCESS_KEY` and quoted JSON keys), scanned for EN/ID prompt injection, and wrapped inside `<untrusted_log>...</untrusted_log>` with closing-tag escaping.
-- **No automated execution:** suggested commands are tokenized with `shlex.split` and restricted to read-only allowlists (`kubectl` blocks `secret`/`configmap`/RBAC resources and `--raw`; `docker inspect` is removed; `journalctl` allows read flags only; `psql` enforces a single-table `pg_*` catalog `SELECT` grammar without `JOIN`, subqueries, or function calls other than `count(*)`; `-f`/`--follow` and shell metacharacters are rejected).
-- **Concurrency & recurrence:** recurring auto-fingerprinted alerts create a new incident after `RESOLVED`/`REJECTED`; triage claims `OPEN -> TRIAGED` atomically; reviewer decisions use conditional SQL `UPDATE` (`WHERE status = 'AWAITING_APPROVAL'`).
+- **Untrusted inputs (best-effort):** `service`, `title`, `prior_incidents`, and `raw_log` are redacted with regex patterns (DB/Redis/AMQP URIs, Basic/Bearer/Slack/cloud keys, CLI `--password`, Cookie headers, prefixed env vars, quoted JSON keys), scanned with EN/ID prompt-injection heuristics, and wrapped inside `<untrusted_log>...</untrusted_log>` with closing-tag escaping.
+- **No automated execution:** suggested commands are tokenized with `shlex.split` and validated against per-subcommand resource and flag allowlists (`kubectl` allows only workload/node/event resources and read flags; `docker stats` requires `--no-stream`; `docker inspect` is disallowed; `systemctl status` rejects remote host flags; `journalctl` allows read flags incl. `-n50`; `psql` allows fixed read-only catalog query templates with no `query` column).
+- **Concurrency & recurrence:** `active_key` unique index collapses concurrent auto-fingerprinted alerts into one active incident and clears on `RESOLVED`/`REJECTED` so recurrences re-triage cleanly; triage claims `OPEN -> TRIAGED` with a 120s `claimed_at` lease and rolls back before releasing on exceptions incl. `CancelledError`; reviewer decisions use conditional SQL `UPDATE` (`WHERE status = 'AWAITING_APPROVAL'`).
 - **API key hygiene:** Gemini API key is passed in the `x-goog-api-key` header (never in query strings), and `fallback_reason` is redacted before storage/logging.
 - **Resilient fallback:** missing `GEMINI_API_KEY`, HTTP 429, timeouts, or malformed JSON automatically drop back to deterministic rule-based triage so the API returns `200 OK`.
 

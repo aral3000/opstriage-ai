@@ -67,6 +67,29 @@ async def get_session() -> AsyncGenerator[AsyncSession, None]:
         yield session
 
 
+async def _ensure_incident_columns(conn) -> None:
+    # ponytail: lightweight ALTER TABLE keeps existing Neon/SQLite tables working until Alembic is introduced.
+    dialect = conn.dialect.name
+    if dialect == "sqlite":
+        rows = (await conn.execute(text("PRAGMA table_info(incidents)"))).all()
+        cols = {row[1] for row in rows}
+        ts_type = "TIMESTAMP"
+    else:
+        rows = (
+            await conn.execute(
+                text("SELECT column_name FROM information_schema.columns WHERE table_name = 'incidents'")
+            )
+        ).all()
+        cols = {row[0] for row in rows}
+        ts_type = "TIMESTAMPTZ"
+
+    if "active_key" not in cols:
+        await conn.execute(text("ALTER TABLE incidents ADD COLUMN active_key VARCHAR(64)"))
+    if "claimed_at" not in cols:
+        await conn.execute(text(f"ALTER TABLE incidents ADD COLUMN claimed_at {ts_type}"))
+    await conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS uq_incidents_active_key ON incidents(active_key)"))
+
+
 async def init_db() -> None:
     from app import models  # noqa: F401
     from app.seed import seed_runbooks
@@ -75,6 +98,7 @@ async def init_db() -> None:
     async with engine.begin() as conn:
         # ponytail: create_all assumes single-instance boot (--max-instances=1); switch to Alembic before scaling out.
         await conn.run_sync(Base.metadata.create_all)
+        await _ensure_incident_columns(conn)
 
     async with get_session_factory()() as session:
         await seed_runbooks(session)

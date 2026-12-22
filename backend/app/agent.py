@@ -297,6 +297,7 @@ async def triage_incident(session: AsyncSession, incident: Incident, raw_log: st
     incident.blocked_commands = cmd_check.blocked
     incident.post_mortem_draft = triage_out.post_mortem_draft
     incident.status = "AWAITING_APPROVAL"
+    incident.claimed_at = None
     tool_records.append(
         ToolCall(
             step_order=5,

@@ -224,3 +224,83 @@ async def test_concurrent_decisions_allow_only_one_transition(client):
     detail = (await client.get(f"/incidents/{inc_id}")).json()
     assert len(detail["approvals"]) == 1
 
+
+async def test_concurrent_recurring_alerts_collapse_into_one_active_incident(client):
+    import asyncio
+
+    payload = {
+        "service": "payments-api",
+        "title": "Pool timeout recurrence",
+        "raw_log": "QueuePool timeout",
+    }
+    first = (await client.post("/webhooks/alerts", json=payload)).json()
+    inc1_id = first["incident"]["id"]
+    await client.post(f"/incidents/{inc1_id}/decision", json={"reviewer": "aral", "decision": "APPROVED"})
+
+    responses = await asyncio.gather(*[client.post("/webhooks/alerts", json=payload) for _ in range(5)])
+    assert all(r.status_code == 200 for r in responses)
+    new_ids = {r.json()["incident"]["id"] for r in responses}
+    assert len(new_ids) == 1
+    assert inc1_id not in new_ids
+    detail = (await client.get(f"/incidents/{next(iter(new_ids))}")).json()
+    assert detail["occurrence_count"] == 5
+    assert len(detail["runs"]) == 1
+
+
+async def test_cancelled_triage_releases_triaged_back_to_open(client):
+    import asyncio
+    from unittest.mock import patch
+
+    from app.db import get_session_factory
+    from app.models import Incident
+    from sqlalchemy import select
+
+    with patch("app.main.triage_incident", side_effect=asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError):
+            await client.post(
+                "/webhooks/alerts",
+                json={"service": "auth-service", "title": "cancel test", "raw_log": "401 burst", "fingerprint": "cancel-fp"},
+            )
+
+    async with get_session_factory()() as sess:
+        inc = await sess.scalar(select(Incident).where(Incident.fingerprint == "cancel-fp"))
+        assert inc is not None
+        assert inc.status == "OPEN"
+        assert inc.claimed_at is None
+
+
+async def test_expired_triaged_lease_can_be_reclaimed(client):
+    from datetime import datetime, timedelta, timezone
+
+    from app.db import get_session_factory
+    from app.models import Incident
+
+    async with get_session_factory()() as sess:
+        sess.add(
+            Incident(
+                fingerprint="stale-lease-fp",
+                source="webhook",
+                service="payments-api",
+                title="Stale lease",
+                status="TRIAGED",
+                claimed_at=datetime.now(timezone.utc) - timedelta(seconds=300),
+                redacted_log="",
+            )
+        )
+        await sess.commit()
+
+    resp = await client.post(
+        "/webhooks/alerts",
+        json={
+            "service": "payments-api",
+            "title": "Stale lease",
+            "raw_log": "QueuePool timeout",
+            "fingerprint": "stale-lease-fp",
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["deduplicated"] is False
+    assert data["incident"]["status"] == "AWAITING_APPROVAL"
+    assert len(data["incident"]["runs"]) == 1
+

@@ -36,11 +36,13 @@ class Incident(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     fingerprint: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    active_key: Mapped[str | None] = mapped_column(String(64), unique=True, index=True, nullable=True, default=None)
     source: Mapped[str] = mapped_column(String(64), default="webhook")
     service: Mapped[str] = mapped_column(String(80), index=True)
     title: Mapped[str] = mapped_column(String(200))
     severity: Mapped[str] = mapped_column(String(8), default="P3", index=True)
     status: Mapped[str] = mapped_column(String(32), default="OPEN", index=True)
+    claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, default=None)
     redacted_log: Mapped[str] = mapped_column(Text)
     redaction_counts: Mapped[dict] = mapped_column(JSON, default=dict)
     prompt_injection_flagged: Mapped[bool] = mapped_column(Boolean, default=False)

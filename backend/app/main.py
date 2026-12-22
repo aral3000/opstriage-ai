@@ -2,12 +2,12 @@ import hashlib
 import hmac
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import desc, select, update
+from sqlalchemy import and_, desc, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -92,28 +92,56 @@ async def _atomic_bump_occurrence(session: AsyncSession, fingerprint: str) -> In
     return await session.scalar(select(Incident).where(Incident.fingerprint == fingerprint))
 
 
-async def _claim_open_for_triage(session: AsyncSession, incident_id: int) -> bool:
-    # Atomic OPEN -> TRIAGED transition prevents duplicate concurrent LLM calls.
+_TRIAGE_LEASE_SECONDS = 120
+
+
+async def _claim_for_triage(session: AsyncSession, incident_id: int) -> bool:
+    # Atomic claim covers OPEN incidents and expired TRIAGED leases (e.g., hard worker crash).
+    now = datetime.now(timezone.utc)
+    lease_cutoff = now - timedelta(seconds=_TRIAGE_LEASE_SECONDS)
     res = await session.execute(
         update(Incident)
-        .where(Incident.id == incident_id, Incident.status == "OPEN")
-        .values(status="TRIAGED", updated_at=datetime.now(timezone.utc))
+        .where(
+            Incident.id == incident_id,
+            or_(
+                Incident.status == "OPEN",
+                and_(
+                    Incident.status == "TRIAGED",
+                    or_(Incident.claimed_at.is_(None), Incident.claimed_at < lease_cutoff),
+                ),
+            ),
+        )
+        .values(status="TRIAGED", claimed_at=now, updated_at=now)
+        .execution_options(synchronize_session=False)
     )
     await session.commit()
     return (res.rowcount or 0) == 1
 
 
 async def _run_claimed_triage(session: AsyncSession, incident: Incident, raw_log: str) -> None:
+    incident_id = incident.id
     try:
         await triage_incident(session, incident, raw_log)
-    except Exception:
+    except BaseException:
+        # Roll back broken transaction before releasing TRIAGED -> OPEN (handles CancelledError too).
+        await session.rollback()
         await session.execute(
             update(Incident)
-            .where(Incident.id == incident.id, Incident.status == "TRIAGED")
-            .values(status="OPEN", updated_at=datetime.now(timezone.utc))
+            .where(Incident.id == incident_id, Incident.status == "TRIAGED")
+            .values(status="OPEN", claimed_at=None, updated_at=datetime.now(timezone.utc))
         )
         await session.commit()
         raise
+
+
+async def _atomic_bump_by_id(session: AsyncSession, incident_id: int) -> Incident | None:
+    await session.execute(
+        update(Incident)
+        .where(Incident.id == incident_id)
+        .values(occurrence_count=Incident.occurrence_count + 1, updated_at=datetime.now(timezone.utc))
+    )
+    await session.commit()
+    return await session.scalar(select(Incident).where(Incident.id == incident_id))
 
 
 async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> WebhookResponse:
@@ -125,17 +153,10 @@ async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> 
     if explicit_fp:
         existing = await session.scalar(select(Incident).where(Incident.fingerprint == base_fp))
         fp = base_fp
+        active_key: str | None = None
     else:
-        existing = await session.scalar(
-            select(Incident)
-            .where(
-                Incident.service == safe_service,
-                Incident.title == safe_title,
-                Incident.status.in_(("OPEN", "TRIAGED", "AWAITING_APPROVAL")),
-            )
-            .order_by(desc(Incident.id))
-            .limit(1)
-        )
+        existing = await session.scalar(select(Incident).where(Incident.active_key == base_fp))
+        active_key = base_fp
         if existing is not None:
             fp = existing.fingerprint
         else:
@@ -143,11 +164,10 @@ async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> 
             fp = f"{base_fp[:23]}-{uuid.uuid4().hex[:8]}" if fp_taken is not None else base_fp
 
     if existing:
-        existing = await _atomic_bump_occurrence(session, fp)
+        existing = await _atomic_bump_by_id(session, existing.id)
         if existing is None:
             raise HTTPException(status_code=500, detail="Incident disappeared during dedup update")
-        # Claim OPEN -> TRIAGED atomically so concurrent retries never double-call the LLM.
-        if existing.status == "OPEN" and await _claim_open_for_triage(session, existing.id):
+        if existing.status in {"OPEN", "TRIAGED"} and await _claim_for_triage(session, existing.id):
             await _run_claimed_triage(session, existing, payload.raw_log)
             return WebhookResponse(
                 deduplicated=False,
@@ -160,6 +180,7 @@ async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> 
 
     incident = Incident(
         fingerprint=fp,
+        active_key=active_key,
         source=payload.source,
         service=safe_service,
         title=safe_title,
@@ -172,10 +193,16 @@ async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> 
         await session.refresh(incident)
     except IntegrityError:
         await session.rollback()
-        existing = await _atomic_bump_occurrence(session, fp)
+        if explicit_fp:
+            existing = await session.scalar(select(Incident).where(Incident.fingerprint == fp))
+        else:
+            existing = await session.scalar(select(Incident).where(Incident.active_key == base_fp))
         if existing is None:
             raise
-        if existing.status == "OPEN" and await _claim_open_for_triage(session, existing.id):
+        existing = await _atomic_bump_by_id(session, existing.id)
+        if existing is None:
+            raise HTTPException(status_code=500, detail="Incident disappeared during dedup update")
+        if existing.status in {"OPEN", "TRIAGED"} and await _claim_for_triage(session, existing.id):
             await _run_claimed_triage(session, existing, payload.raw_log)
             return WebhookResponse(
                 deduplicated=False,
@@ -186,7 +213,7 @@ async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> 
             incident=IncidentDetailOut.model_validate(await _load_incident_detail(session, existing.id)),
         )
 
-    if await _claim_open_for_triage(session, incident.id):
+    if await _claim_for_triage(session, incident.id):
         await _run_claimed_triage(session, incident, payload.raw_log)
     return WebhookResponse(
         deduplicated=False,
@@ -278,10 +305,11 @@ async def submit_decision(
     prev_status = "AWAITING_APPROVAL"
     new_status = "RESOLVED" if body.decision == "APPROVED" else "REJECTED"
     # Atomic state transition prevents concurrent double-approval race conditions.
+    # Clearing active_key allows future auto-fingerprinted recurrences to open a new incident atomically.
     res = await session.execute(
         update(Incident)
         .where(Incident.id == incident_id, Incident.status == prev_status)
-        .values(status=new_status, updated_at=datetime.now(timezone.utc))
+        .values(status=new_status, active_key=None, updated_at=datetime.now(timezone.utc))
     )
     if (res.rowcount or 0) != 1:
         await session.rollback()
