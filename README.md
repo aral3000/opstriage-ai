@@ -1,12 +1,13 @@
 # OpsTriage AI
 
-Production-oriented incident triage and runbook agent built with **FastAPI**, **React + TypeScript**, **PostgreSQL**, **Docker**, **automated testing (`pytest` + `Vitest`)**, and **Vercel** / **GCP Cloud Run** deployment configs.
+Production-oriented incident triage and runbook agent built with **FastAPI**, **React + TypeScript**, **PostgreSQL**, **Docker**, and **automated testing (`pytest` + `Vitest`)**, deployed on **Vercel + Neon PostgreSQL** (with an optional, not-yet-activated **GCP Cloud Run** CI/CD blueprint).
 
 ## Live Demo
 
 - **Frontend Console:** https://opstriage-ai-three.vercel.app
 - **Backend API:** https://opstriage-ai-api.vercel.app ([`/healthz`](https://opstriage-ai-api.vercel.app/healthz), [`/runbooks`](https://opstriage-ai-api.vercel.app/runbooks), [`/incidents`](https://opstriage-ai-api.vercel.app/incidents))
 - **Runtime:** Vercel Hobby (zero-config FastAPI Fluid Compute + Vite) + **Neon PostgreSQL** + **`gemini-flash-lite-latest`** (~3.2s live end-to-end triage)
+- **GCP Cloud Run status:** not deployed yet (requires an active GCP billing account / card). The `Dockerfile`s and `.github/workflows/ci-deploy.yml` (WIF, Artifact Registry, Secret Manager, Cloud Run) are ready in the repo for future cutover.
 - **Write auth:** mutating endpoints (`/webhooks/alerts`, `/simulator/trigger/{id}`, `/incidents/{id}/decision`) require `X-Webhook-Secret`.
 
 > Note: The frontend UI is a utilitarian operational *draft without direction* (no separate `DESIGN.md` was provided), using dials `ENERGY 1 / RHYTHM 1 / MOTION 1`.
@@ -97,7 +98,9 @@ Both services currently run on Vercel's free Hobby tier without a credit card:
 - **Frontend (`frontend/`):** Vite build with `VITE_API_URL` pointing to the deployed backend origin.
 - Both directories include `.vercelignore` so local `.venv/`, `node_modules/`, `tests/`, and `.env*` are never uploaded.
 
-## Zero-Cost GCP Cloud Run Deploy (via GitHub Actions)
+## Optional GCP Cloud Run Deploy (Blueprint, Not Yet Active)
+
+> Status: configuration ready only (requires GCP billing activation). Live production currently runs on Vercel + Neon PostgreSQL above. The workflow's deploy job stays skipped until `vars.GCP_PROJECT_ID` is set.
 
 1. Provision a free PostgreSQL database on **Neon** or **Supabase**.
 2. In GCP, enable `run.googleapis.com`, `artifactregistry.googleapis.com`, and `secretmanager.googleapis.com`.
