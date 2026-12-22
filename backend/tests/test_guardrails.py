@@ -116,6 +116,8 @@ def test_validate_commands_allows_read_only_and_blocks_bypasses():
         "kubectl get Secret.v1",
         "kubectl describe cm app-config",
         "kubectl describe secret db-creds",
+        "kubectl get pod/a secret/db",
+        "kubectl describe pods/a configmap/app",
         "kubectl get pods -o yaml",
         "kubectl get pods -w",
         "kubectl get pods -pf",

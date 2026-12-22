@@ -177,10 +177,14 @@ def _check_kubectl(tokens: list[str]) -> bool:
         return False
 
     if sub in {"get", "describe"}:
-        res_token = positionals[0].lower()
-        res_head = res_token.split("/", 1)[0]
-        parts = res_head.split(",")
-        if not all(p in _KUBECTL_ALLOWED_RESOURCES for p in parts):
+        slashed = ["/" in p for p in positionals]
+        if any(slashed):
+            if not all(slashed):
+                return False
+            heads = [p.split("/", 1)[0] for p in positionals]
+        else:
+            heads = positionals[0].split(",")
+        if not all(h.lower() in _KUBECTL_ALLOWED_RESOURCES for h in heads):
             return False
     elif sub == "top":
         if positionals[0].lower() not in {"pod", "pods", "po", "node", "nodes", "no"}:
