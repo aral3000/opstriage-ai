@@ -184,3 +184,43 @@ def test_postgres_url_normalization_and_ssl_mapping(monkeypatch):
     finally:
         get_settings.cache_clear()
 
+
+async def test_alert_recurs_after_resolved_without_explicit_fingerprint(client):
+    payload = {
+        "service": "payments-api",
+        "title": "QueuePool timeout spike",
+        "raw_log": "QueuePool limit reached",
+    }
+    first = (await client.post("/webhooks/alerts", json=payload)).json()
+    inc1_id = first["incident"]["id"]
+    dec = await client.post(
+        f"/incidents/{inc1_id}/decision",
+        json={"reviewer": "aral", "decision": "APPROVED"},
+    )
+    assert dec.status_code == 200
+    assert dec.json()["status"] == "RESOLVED"
+
+    # Same auto-fingerprinted alert after resolution must open and triage a new incident.
+    second = (await client.post("/webhooks/alerts", json=payload)).json()
+    assert second["deduplicated"] is False
+    assert second["incident"]["id"] != inc1_id
+    assert second["incident"]["status"] == "AWAITING_APPROVAL"
+    assert len(second["incident"]["runs"]) == 1
+
+
+async def test_concurrent_decisions_allow_only_one_transition(client):
+    import asyncio
+
+    trig = (await client.post("/simulator/trigger/db-pool-leak")).json()
+    inc_id = trig["incident"]["id"]
+
+    r1, r2 = await asyncio.gather(
+        client.post(f"/incidents/{inc_id}/decision", json={"reviewer": "rev1", "decision": "APPROVED"}),
+        client.post(f"/incidents/{inc_id}/decision", json={"reviewer": "rev2", "decision": "REJECTED"}),
+    )
+    codes = sorted([r1.status_code, r2.status_code])
+    assert codes == [200, 409]
+
+    detail = (await client.get(f"/incidents/{inc_id}")).json()
+    assert len(detail["approvals"]) == 1
+

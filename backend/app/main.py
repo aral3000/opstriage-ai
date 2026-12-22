@@ -92,16 +92,63 @@ async def _atomic_bump_occurrence(session: AsyncSession, fingerprint: str) -> In
     return await session.scalar(select(Incident).where(Incident.fingerprint == fingerprint))
 
 
+async def _claim_open_for_triage(session: AsyncSession, incident_id: int) -> bool:
+    # Atomic OPEN -> TRIAGED transition prevents duplicate concurrent LLM calls.
+    res = await session.execute(
+        update(Incident)
+        .where(Incident.id == incident_id, Incident.status == "OPEN")
+        .values(status="TRIAGED", updated_at=datetime.now(timezone.utc))
+    )
+    await session.commit()
+    return (res.rowcount or 0) == 1
+
+
+async def _run_claimed_triage(session: AsyncSession, incident: Incident, raw_log: str) -> None:
+    try:
+        await triage_incident(session, incident, raw_log)
+    except Exception:
+        await session.execute(
+            update(Incident)
+            .where(Incident.id == incident.id, Incident.status == "TRIAGED")
+            .values(status="OPEN", updated_at=datetime.now(timezone.utc))
+        )
+        await session.commit()
+        raise
+
+
 async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> WebhookResponse:
-    fp = _compute_fingerprint(payload)
-    existing = await session.scalar(select(Incident).where(Incident.fingerprint == fp))
+    safe_service = redact_sensitive(payload.service.strip().lower()).text
+    safe_title = redact_sensitive(payload.title.strip()).text
+    explicit_fp = bool(payload.fingerprint and payload.fingerprint.strip())
+    base_fp = _compute_fingerprint(payload)
+
+    if explicit_fp:
+        existing = await session.scalar(select(Incident).where(Incident.fingerprint == base_fp))
+        fp = base_fp
+    else:
+        existing = await session.scalar(
+            select(Incident)
+            .where(
+                Incident.service == safe_service,
+                Incident.title == safe_title,
+                Incident.status.in_(("OPEN", "TRIAGED", "AWAITING_APPROVAL")),
+            )
+            .order_by(desc(Incident.id))
+            .limit(1)
+        )
+        if existing is not None:
+            fp = existing.fingerprint
+        else:
+            fp_taken = await session.scalar(select(Incident.id).where(Incident.fingerprint == base_fp))
+            fp = f"{base_fp[:23]}-{uuid.uuid4().hex[:8]}" if fp_taken is not None else base_fp
+
     if existing:
         existing = await _atomic_bump_occurrence(session, fp)
         if existing is None:
             raise HTTPException(status_code=500, detail="Incident disappeared during dedup update")
-        # Retry triage if a prior run failed before leaving OPEN status.
-        if existing.status == "OPEN":
-            await triage_incident(session, existing, payload.raw_log)
+        # Claim OPEN -> TRIAGED atomically so concurrent retries never double-call the LLM.
+        if existing.status == "OPEN" and await _claim_open_for_triage(session, existing.id):
+            await _run_claimed_triage(session, existing, payload.raw_log)
             return WebhookResponse(
                 deduplicated=False,
                 incident=IncidentDetailOut.model_validate(await _load_incident_detail(session, existing.id)),
@@ -111,8 +158,6 @@ async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> 
             incident=IncidentDetailOut.model_validate(await _load_incident_detail(session, existing.id)),
         )
 
-    safe_service = redact_sensitive(payload.service.strip().lower()).text
-    safe_title = redact_sensitive(payload.title.strip()).text
     incident = Incident(
         fingerprint=fp,
         source=payload.source,
@@ -130,8 +175,8 @@ async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> 
         existing = await _atomic_bump_occurrence(session, fp)
         if existing is None:
             raise
-        if existing.status == "OPEN":
-            await triage_incident(session, existing, payload.raw_log)
+        if existing.status == "OPEN" and await _claim_open_for_triage(session, existing.id):
+            await _run_claimed_triage(session, existing, payload.raw_log)
             return WebhookResponse(
                 deduplicated=False,
                 incident=IncidentDetailOut.model_validate(await _load_incident_detail(session, existing.id)),
@@ -141,7 +186,8 @@ async def _ingest_alert(session: AsyncSession, payload: AlertWebhookRequest) -> 
             incident=IncidentDetailOut.model_validate(await _load_incident_detail(session, existing.id)),
         )
 
-    await triage_incident(session, incident, payload.raw_log)
+    if await _claim_open_for_triage(session, incident.id):
+        await _run_claimed_triage(session, incident, payload.raw_log)
     return WebhookResponse(
         deduplicated=False,
         incident=IncidentDetailOut.model_validate(await _load_incident_detail(session, incident.id)),
@@ -229,21 +275,27 @@ async def submit_decision(
     body: DecisionRequest,
     session: AsyncSession = Depends(get_session),
 ):
-    incident = await session.scalar(select(Incident).where(Incident.id == incident_id))
-    if incident is None:
-        raise HTTPException(status_code=404, detail="Incident not found")
-    if incident.status != "AWAITING_APPROVAL":
+    prev_status = "AWAITING_APPROVAL"
+    new_status = "RESOLVED" if body.decision == "APPROVED" else "REJECTED"
+    # Atomic state transition prevents concurrent double-approval race conditions.
+    res = await session.execute(
+        update(Incident)
+        .where(Incident.id == incident_id, Incident.status == prev_status)
+        .values(status=new_status, updated_at=datetime.now(timezone.utc))
+    )
+    if (res.rowcount or 0) != 1:
+        await session.rollback()
+        current_status = await session.scalar(select(Incident.status).where(Incident.id == incident_id))
+        if current_status is None:
+            raise HTTPException(status_code=404, detail="Incident not found")
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"Incident in status {incident.status} cannot accept a decision",
+            detail=f"Incident in status {current_status} cannot accept a decision",
         )
 
-    prev_status = incident.status
-    new_status = "RESOLVED" if body.decision == "APPROVED" else "REJECTED"
-    incident.status = new_status
     session.add(
         ApprovalAuditLog(
-            incident_id=incident.id,
+            incident_id=incident_id,
             reviewer=body.reviewer.strip(),
             decision=body.decision,
             note=body.note.strip(),
@@ -252,7 +304,7 @@ async def submit_decision(
         )
     )
     await session.commit()
-    return IncidentDetailOut.model_validate(await _load_incident_detail(session, incident.id))
+    return IncidentDetailOut.model_validate(await _load_incident_detail(session, incident_id))
 
 
 @app.get("/runbooks", response_model=list[RunbookOut])

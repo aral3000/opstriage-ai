@@ -1,6 +1,6 @@
 # OpsTriage AI
 
-Production-oriented incident triage and runbook agent built with **FastAPI**, **React + TypeScript**, **PostgreSQL**, **Docker**, and **automated testing (`pytest` + `Vitest`)**, deployed on **Vercel + Neon PostgreSQL** (with an optional, not-yet-activated **GCP Cloud Run** CI/CD blueprint).
+LLM-assisted incident triage and runbook workflow built with **FastAPI**, **React + TypeScript**, **PostgreSQL**, **Docker**, and **automated testing (`pytest` + `Vitest`)**, deployed on **Vercel + Neon PostgreSQL** (with an optional, not-yet-activated **GCP Cloud Run** CI/CD blueprint).
 
 ## Live Demo
 
@@ -74,7 +74,7 @@ Open `http://localhost:5173`. Vite proxies `/api/*` to `http://127.0.0.1:8000`.
 ## Testing
 
 ```bash
-# Backend unit + integration tests (15/15 passing)
+# Backend unit + integration tests (17/17 passing)
 cd backend && pytest -v
 
 # Frontend component tests (4/4 passing) + typecheck + production build
@@ -83,10 +83,11 @@ cd frontend && npm test && npm run build
 
 ## Security & Guardrails Notes
 
-- **Independent adversarial audit:** 14/14 findings closed and re-verified (`pytest` 15/15, `Vitest` 4/4, `tsc + vite build` OK).
-- **Webhook & write authentication:** set `WEBHOOK_SECRET` to enforce `X-Webhook-Secret` header validation (`hmac.compare_digest`) across all mutating endpoints (`/webhooks/alerts`, `/simulator/trigger/{id}`, `/incidents/{id}/decision`). The UI prompts for the secret in `sessionStorage` when a write call returns `401`.
-- **Untrusted inputs:** `service`, `title`, `prior_incidents`, and `raw_log` are redacted, scanned for prompt injection, and wrapped inside `<untrusted_log>...</untrusted_log>` with closing-tag escaping.
-- **No automated execution:** the agent only suggests read-only commands approved by a strict prefix allowlist (no `curl`, no `-f/--follow`, `psql` restricted to read-only `pg_stat_*`/`pg_locks` catalogs, and shell metacharacter rejection).
+- **Guardrail hardening (2026-12-22):** closed external adversarial review bypasses in `guardrails.py` and `main.py` (`pytest` 17/17, `Vitest` 4/4, `tsc + vite build` OK). Note: regex redaction and prompt-injection checks are defense-in-depth heuristics, not complete sandboxes.
+- **Webhook & write authentication:** set `WEBHOOK_SECRET` to enforce `X-Webhook-Secret` header validation (`hmac.compare_digest`) across all mutating endpoints (`/webhooks/alerts`, `/simulator/trigger/{id}`, `/incidents/{id}/decision`). The UI prompts for the secret in `sessionStorage` when a write call returns `401`. Note: read endpoints (`GET /incidents`) remain unauthenticated for the public demo console.
+- **Untrusted inputs:** `service`, `title`, `prior_incidents`, and `raw_log` are redacted (including prefixed env vars such as `DB_PASSWORD`/`AWS_SECRET_ACCESS_KEY` and quoted JSON keys), scanned for EN/ID prompt injection, and wrapped inside `<untrusted_log>...</untrusted_log>` with closing-tag escaping.
+- **No automated execution:** suggested commands are tokenized with `shlex.split` and restricted to read-only allowlists (`kubectl` blocks `secret`/`configmap`/RBAC resources and `--raw`; `docker inspect` is removed; `journalctl` allows read flags only; `psql` enforces a single-table `pg_*` catalog `SELECT` grammar without `JOIN`, subqueries, or function calls other than `count(*)`; `-f`/`--follow` and shell metacharacters are rejected).
+- **Concurrency & recurrence:** recurring auto-fingerprinted alerts create a new incident after `RESOLVED`/`REJECTED`; triage claims `OPEN -> TRIAGED` atomically; reviewer decisions use conditional SQL `UPDATE` (`WHERE status = 'AWAITING_APPROVAL'`).
 - **API key hygiene:** Gemini API key is passed in the `x-goog-api-key` header (never in query strings), and `fallback_reason` is redacted before storage/logging.
 - **Resilient fallback:** missing `GEMINI_API_KEY`, HTTP 429, timeouts, or malformed JSON automatically drop back to deterministic rule-based triage so the API returns `200 OK`.
 
